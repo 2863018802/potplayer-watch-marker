@@ -115,7 +115,7 @@ internal sealed class SettingsWindow : Form
             ReadOnly = true, BorderStyle = BorderStyle.None, BackColor = Color.FromArgb(30, 31, 34),
             ForeColor = Color.FromArgb(225, 222, 215), Font = Font,
             Bounds = new Rectangle(30, 100, 640, 450),
-            Text = "开始使用\n\n启动工具后，照常用 PotPlayer 打开 MP4。播放器内部自动下一集或手动换集，都可以记录。\n\n关闭播放器后\n\n工具会更新最后一集所在目录的箭头标记，并刷新已打开的对应文件夹。按名称排序即可找到观看位置，双击标记可从保存的时分秒继续播放。\n\n标记文件\n\n显示为“视频名称 看到这里”，实际格式为 .lnk 快捷方式。每个文件夹保留一个工具标记，请保留快捷方式描述中的归属标识。\n\n后台运行\n\n关闭此窗口后继续在托盘运行。双击托盘图标可重新打开。开机启动、通知提醒可在设置中调整并保存。退出工具后会停止记录。\n\n监控范围\n\n" + root + "\n程序监控所在文件夹的上一级目录及子目录中的 MP4。\n\n运行限制\n\n播放器标题需要显示 MP4 文件名。同名视频无法唯一定位时会提示。关闭通知后，异常仍可在设置页面查看。"
+            Text = "开始使用\n\n启动工具后，照常用 PotPlayer 打开 MKV、MP4 等视频。播放器内部自动下一集或手动换集，都可以记录。\n\n关闭播放器后\n\n工具会更新最后一集所在目录的箭头标记，并刷新已打开的对应文件夹。按名称排序即可找到观看位置，双击标记可从保存的时分秒继续播放。\n\n标记文件\n\n显示为“视频名称 看到这里”，实际格式为 .lnk 快捷方式。每个文件夹保留一个工具标记，请保留快捷方式描述中的归属标识。\n\n后台运行\n\n关闭此窗口后继续在托盘运行。双击托盘图标可重新打开。开机启动、通知提醒可在设置中调整并保存。退出工具后会停止记录。\n\n监控范围\n\n" + root + "\n程序监控所在文件夹的上一级目录及子目录中的本地视频。\n\n运行限制\n\n播放器标题需要显示包含扩展名的视频文件名。同名视频无法唯一定位时会提示。关闭通知后，异常仍可在设置页面查看。"
         };
         help.Text = help.Text.Replace("\n", "\r\n");
         helpPage.Controls.Add(help);
@@ -143,7 +143,7 @@ internal sealed class SettingsWindow : Form
         settingsNav.Click += (s, e) => navigate(false);
         helpNav.Click += (s, e) => navigate(true);
         navigate(false);
-        var version = TextLabel("版本 0.5.0", 9F, Color.FromArgb(147, 140, 126));
+        var version = TextLabel("版本 0.6.0", 9F, Color.FromArgb(147, 140, 126));
         version.SetBounds(26, 538, 130, 26);
         sidebar.Controls.Add(version);
     }
@@ -192,6 +192,15 @@ internal static class Program
     static List<Session> sessions = new List<Session>();
     static Dictionary<string, List<string>> index = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
     static DateTime indexed = DateTime.MinValue;
+    static string lastMissingName;
+    // Also recognize these containers while the video renderer is initializing.
+    static readonly HashSet<string> VideoExtensions = new HashSet<string>((
+        ".3g2 .3gp .3gp2 .3gpp .amv .asf .asx .avi .divx .dmskm .dpg .dvr-ms .evo .f4v .flv " +
+        ".ifo .k3g .lmp4 .m1v .m2t .m2ts .m2v .m4v .mkv .mov .mp2v .mp4 .mpe .mpeg .mpg " +
+        ".mpv2 .mqv .mts .mxf .nsr .nsv .ogm .ogv .qt .ram .rm .rmvb .rpm .skm .tp .tpr " +
+        ".trp .ts .vob .webm .wm .wmp .wmv .wmx .wtv .wvx .av1 .dav .h264 .h265 .hevc " +
+        ".m2p .mkv3d .mk3d .mpv .mvs .ogx .rec .tod .vro .y4m").Split(' '), StringComparer.OrdinalIgnoreCase);
+    static readonly HashSet<string> ExtraVideos = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
     static NotifyIcon tray;
     static string owner;
     static string lastError;
@@ -228,7 +237,7 @@ internal static class Program
         {
             using (var preview = new SettingsWindow(Root, false, true, appIcon, (a, n) => { }))
             {
-                preview.RefreshStatus("正在记录 · 第 69 集", "识别到播放器内部切换的集数\n退出 PotPlayer 后更新文件夹标记");
+                preview.RefreshStatus("正在记录 · S01E06.mkv\n00:18:35", "关闭 PotPlayer 后自动更新标记\n" + Root);
                 preview.Show();
                 if (args.Contains("--preview-help")) preview.Controls.OfType<Panel>().SelectMany(panel => panel.Controls.OfType<Button>()).First(button => button.Text == "使用说明").PerformClick();
                 Application.DoEvents();
@@ -266,6 +275,7 @@ internal static class Program
             menu.Items.Add("退出工具", null, (s, e) => Application.Exit());
             tray.ContextMenuStrip = menu;
             tray.DoubleClick += (s, e) => ShowStatus();
+            LoadVideoAssociations();
             BuildIndex();
             MigrateLegacyMarkers();
             var timer = new Timer { Interval = 1000 };
@@ -363,6 +373,47 @@ internal static class Program
         return Path.GetFullPath(path).StartsWith(Root.TrimEnd('\\') + "\\", StringComparison.OrdinalIgnoreCase);
     }
 
+    static void LoadVideoAssociations()
+    {
+        foreach (var hive in new[] { Registry.CurrentUser, Registry.LocalMachine })
+        foreach (string key in new[] { @"Software\RegisteredApplications", @"Software\WOW6432Node\RegisteredApplications" })
+        {
+            try
+            {
+                using (var apps = hive.OpenSubKey(key))
+                {
+                    if (apps == null) continue;
+                    foreach (string app in apps.GetValueNames())
+                    {
+                        if (!app.StartsWith("PotPlayer", StringComparison.OrdinalIgnoreCase)) continue;
+                        string capabilities = apps.GetValue(app) as string;
+                        if (string.IsNullOrEmpty(capabilities)) continue;
+                        using (var associations = hive.OpenSubKey(capabilities + @"\FileAssociations"))
+                        {
+                            if (associations == null) continue;
+                            foreach (string extension in associations.GetValueNames())
+                            {
+                                if (!extension.StartsWith(".") || VideoExtensions.Contains(extension)) continue;
+                                string type = associations.GetValue(extension) as string;
+                                if (string.IsNullOrEmpty(type)) continue;
+                                using (var format = Registry.ClassesRoot.OpenSubKey(type))
+                                {
+                                    string description = format == null ? "" : Convert.ToString(format.GetValue(""));
+                                    if (description.IndexOf("Video File", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                        description.Contains("视频文件") || description.Contains("电影文件"))
+                                        VideoExtensions.Add(extension);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            catch (System.Security.SecurityException) { }
+            catch (UnauthorizedAccessException) { }
+            catch (IOException) { }
+        }
+    }
+
     static void BuildIndex()
     {
         var replacement = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
@@ -375,9 +426,10 @@ internal static class Program
             {
                 foreach (string child in Directory.GetDirectories(folder))
                     if ((File.GetAttributes(child) & FileAttributes.ReparsePoint) == 0) folders.Push(child);
-                foreach (string file in Directory.GetFiles(folder, "*.mp4"))
+                foreach (string file in Directory.EnumerateFiles(folder))
                 {
                     string name = Path.GetFileName(file);
+                    if (!VideoExtensions.Contains(Path.GetExtension(name)) && !ExtraVideos.Contains(name)) continue;
                     if (!replacement.ContainsKey(name)) replacement[name] = new List<string>();
                     replacement[name].Add(file);
                 }
@@ -387,6 +439,22 @@ internal static class Program
         }
         index = replacement;
         indexed = DateTime.UtcNow;
+    }
+
+    static string VideoName(string title, IntPtr window)
+    {
+        const string ending = " - PotPlayer";
+        if (!title.EndsWith(ending, StringComparison.OrdinalIgnoreCase)) return null;
+        string name = title.Substring(0, title.Length - ending.Length);
+        if (name.IndexOfAny(Path.GetInvalidPathChars()) >= 0 || name.Contains("://")) return null;
+        string extension = Path.GetExtension(name);
+        if (VideoExtensions.Contains(extension)) return name;
+
+        // PotPlayer reports the current video width even for custom file associations.
+        // Remember only this filename so a generic extension does not index unrelated files.
+        if (extension.Length == 0 || !(QueryPlayer(window, 24624) > 0)) return null;
+        if (ExtraVideos.Add(Path.GetFileName(name))) indexed = DateTime.MinValue;
+        return name;
     }
 
     static string WindowFile(int processId)
@@ -399,14 +467,8 @@ internal static class Program
             if (pid != processId) return true;
             var title = new StringBuilder(4096);
             GetWindowText(window, title, title.Capacity);
-            string value = title.ToString();
-            const string ending = " - PotPlayer";
-            if (value.EndsWith(ending, StringComparison.OrdinalIgnoreCase))
-            {
-                string name = value.Substring(0, value.Length - ending.Length);
-                if (name.EndsWith(".mp4", StringComparison.OrdinalIgnoreCase)) result = name;
-            }
-            return true;
+            result = VideoName(title.ToString(), window);
+            return result == null;
         }, IntPtr.Zero);
         return result;
     }
@@ -426,9 +488,14 @@ internal static class Program
 
     static string Resolve(string name, Process player)
     {
-        if (Path.IsPathRooted(name) && InsideRoot(name) && File.Exists(name)) return name;
+        if (Path.IsPathRooted(name)) return InsideRoot(name) && File.Exists(name) ? name : null;
         List<string> candidates;
-        if (!index.TryGetValue(name, out candidates)) { BuildIndex(); index.TryGetValue(name, out candidates); }
+        if (!index.TryGetValue(name, out candidates) && (lastMissingName != name || (DateTime.UtcNow - indexed).TotalSeconds >= 5))
+        {
+            lastMissingName = name;
+            BuildIndex();
+            index.TryGetValue(name, out candidates);
+        }
         if (candidates == null) return null;
         candidates = candidates.Where(File.Exists).ToList();
         if (candidates.Count == 1) return candidates[0];
@@ -634,8 +701,15 @@ internal static class Program
                 foreach (string marker in Directory.GetFiles(folder, "*" + Suffix).Where(file => Owned(file, owner)))
                 {
                     string name = Path.GetFileName(marker);
-                    string video = Path.Combine(folder, name.Substring(0, name.Length - Suffix.Length) + ".mp4");
-                    if (File.Exists(video)) UpdateMarker(video, owner);
+                    string stem = name.Substring(0, name.Length - Suffix.Length);
+                    var matches = Directory.EnumerateFiles(folder)
+                        .Where(path => VideoExtensions.Contains(Path.GetExtension(path)) &&
+                            string.Equals(Path.GetFileNameWithoutExtension(path), stem, StringComparison.OrdinalIgnoreCase))
+                        .ToList();
+                    // Legacy markers were produced by the MP4-only version.
+                    string video = matches.Count == 1 ? matches[0] : matches.FirstOrDefault(path =>
+                        string.Equals(Path.GetExtension(path), ".mp4", StringComparison.OrdinalIgnoreCase));
+                    if (video != null) UpdateMarker(video, owner);
                 }
             }
             catch (Exception error) { Report(error.Message); }
@@ -673,12 +747,18 @@ internal static class Program
         InstallMarkerIcon();
         string folder = Path.Combine(Path.GetTempPath(), "PotWatchMarkerTest-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(folder);
-        string a = Path.Combine(folder, "第01集.mp4"), b = Path.Combine(folder, "第02集.mp4");
+        string a = Path.Combine(folder, "第01集.mp4"), b = Path.Combine(folder, "第02集 4K.MkV");
+        foreach (string extension in new[] { ".mkv", ".MKV", ".ts", ".m2ts", ".avi", ".mov", ".webm", ".mp4" })
+        {
+            string video = "第02集 4K" + extension;
+            if (VideoName(video + " - PotPlayer", IntPtr.Zero) != video) throw new Exception("视频识别失败 " + extension);
+        }
+        if (VideoName("第02集.srt - PotPlayer", IntPtr.Zero) != null) throw new Exception("误识别字幕");
         File.WriteAllText(a, ""); File.WriteAllText(b, "");
         string identity = "PotWatchMarker/1 test";
         UpdateMarker(a, identity); UpdateMarker(a, identity); UpdateMarker(b, identity);
-        if (Directory.GetFiles(folder, "*" + Suffix + ".lnk").Length != 1 || !Owned(Path.Combine(folder, "第02集" + Suffix + ".lnk"), identity)) throw new Exception("重命名测试失败");
-        string shortcut = Path.Combine(folder, "第02集" + Suffix + ".lnk");
+        string shortcut = Path.Combine(folder, "第02集 4K" + Suffix + ".lnk");
+        if (Directory.GetFiles(folder, "*" + Suffix + ".lnk").Length != 1 || !Owned(shortcut, identity)) throw new Exception("重命名测试失败");
         if (ReadShortcut(shortcut, "TargetPath") != b || !ReadShortcut(shortcut, "IconLocation").StartsWith(MarkerIcon, StringComparison.OrdinalIgnoreCase))
             throw new Exception("快捷方式目标或图标错误");
         UpdateMarker(b, identity, Application.ExecutablePath, 754321);
@@ -689,7 +769,7 @@ internal static class Program
         File.WriteAllText(Path.Combine(folder, "用户文件" + Suffix), "personal");
         UpdateMarker(a, identity);
         if (File.ReadAllText(Path.Combine(folder, "用户文件" + Suffix)) != "personal") throw new Exception("用户文件保护失败");
-        WriteShortcut(Path.Combine(folder, "第02集" + Suffix + ".lnk"), b, "personal");
+        WriteShortcut(shortcut, b, "personal");
         bool conflict = false;
         try { UpdateMarker(b, identity); } catch (IOException) { conflict = true; }
         if (!conflict || !Owned(Path.Combine(folder, "第01集" + Suffix + ".lnk"), identity)) throw new Exception("冲突保护失败");
@@ -734,6 +814,6 @@ internal static class Program
         }
         foreach (string file in Directory.GetFiles(folder)) File.Delete(file);
         Directory.Delete(folder);
-        File.WriteAllText(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "self-test-result.txt"), "PASS: repeat, rename, ownership, conflict, duplicate cleanup, settings UI, preferences roundtrip, startup enable/disable, notification persistence; original settings restored");
+        File.WriteAllText(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "self-test-result.txt"), "PASS: video formats, seek, repeat, rename, ownership, conflict, duplicate cleanup, settings UI, preferences roundtrip, startup enable/disable, notification persistence; original settings restored");
     }
 }
